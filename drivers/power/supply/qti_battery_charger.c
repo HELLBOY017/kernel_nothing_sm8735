@@ -468,6 +468,7 @@ struct battery_chg_dev {
 	bool				initialized;
 	bool				notify_en;
 	bool				error_prop;
+	bool				wls_not_supported;
 #ifdef NT_EDIT
 	u32				chg_data_id;
 #endif
@@ -1761,6 +1762,107 @@ exit:
 	return buflen;
 }
 
+static int charging_en_seq_show(struct seq_file *m, void *v)
+{
+	struct battery_chg_dev *bcdev = m->private;
+	struct psy_state *pst_usb = &bcdev->psy_list[PSY_TYPE_USB];
+	struct psy_state *pst_wls = &bcdev->psy_list[PSY_TYPE_WLS];
+	bool usb_enabled = false, wls_enabled = false;
+	int rc;
+
+	rc = read_property_id(bcdev, pst_usb, NT_CHARGE_ENABLE);
+	if (rc < 0)
+		return rc;
+	usb_enabled = !!pst_usb->prop[NT_CHARGE_ENABLE];
+
+	if (!bcdev->wls_not_supported) {
+		rc = read_property_id(bcdev, pst_wls, WLS_EN);
+		if (rc < 0)
+			return rc;
+		wls_enabled = !!pst_wls->prop[WLS_EN];
+	}
+
+	// Both should be in the same state, if not it indicates an error
+	if (usb_enabled != wls_enabled && !bcdev->wls_not_supported) {
+		pr_warn("Inconsistent charging states: USB=%d, WLS=%d\n",
+			usb_enabled, wls_enabled);
+	}
+
+	seq_printf(m, "%d\n", usb_enabled);
+	return 0;
+}
+
+static int charging_en_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, charging_en_seq_show, pde_data(inode));
+}
+
+static ssize_t charging_en_write(struct file *file, const char __user *buff,
+               size_t count, loff_t *ppos)
+{
+	struct battery_chg_dev *bcdev = pde_data(file_inode(file));
+	u8 *buf_tmp = NULL;
+	int buflen = count;
+	bool val;
+
+	if (bcdev == NULL) {
+		pr_err("bcdev is NULL\n");
+		return -EINVAL;
+	}
+	if (buflen < 0) {
+		pr_err("proc count fail:%d\n", buflen);
+		return -EINVAL;
+	} else {
+		buf_tmp = (u8 *)kzalloc((buflen + 1) * sizeof(u8), GFP_KERNEL);
+		if (buf_tmp == NULL) {
+			pr_err("proc write buf zalloc fail\n");
+			return -ENOMEM;
+		}
+	}
+
+	if (copy_from_user(buf_tmp, buff, buflen)) {
+		pr_err("proc charging_en fail\n");
+		goto exit;
+	}
+
+	if (kstrtobool(buf_tmp, &val)) {
+		pr_err("kstrtobool fail\n");
+		goto exit;
+	}
+	pr_err("%s,val:%d", __func__, val);
+
+	// First disable/enable USB charging
+	int rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+				NT_CHARGE_ENABLE, val);
+	if (rc < 0) {
+		pr_err("Failed to %s USB charging, rc=%d\n",
+			val ? "enable" : "disable", rc);
+		goto exit;
+	}
+
+	// Then disable/enable wireless charging
+	if (!bcdev->wls_not_supported) {
+		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_WLS],
+					WLS_EN, val);
+		if (rc < 0) {
+			pr_err("Failed to %s wireless charging, rc=%d\n",
+				val ? "enable" : "disable", rc);
+			// Revert USB charging state on wireless charging failure
+			write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+					NT_CHARGE_ENABLE, !val);
+			goto exit;
+		}
+	}
+
+	pr_info("Charging %s for both USB and wireless\n",
+		val ? "enabled" : "disabled");
+
+exit:
+	kfree(buf_tmp);
+	buf_tmp = NULL;
+	return buflen;
+}
+
 static int nt_otg_enable_show(struct seq_file *m, void *v)
 {
 	struct battery_chg_dev *bcdev = m->private;
@@ -2770,6 +2872,12 @@ const struct nt_proc entries[] = {
 	                  .proc_lseek = seq_lseek,
 	                  .proc_release = single_release,
 	                  .proc_write = scenario_fcc_write,}
+	},
+	{"charging_en",{.proc_open = charging_en_open,
+	                  .proc_read = seq_read,
+	                  .proc_lseek = seq_lseek,
+	                  .proc_release = single_release,
+	                  .proc_write = charging_en_write,}
 	},
 	{"nt_otg_enable",{.proc_open = nt_otg_enable_open,
 	                  .proc_read = seq_read,
@@ -4542,6 +4650,92 @@ static ssize_t wls_en_store(const struct class *c,
 }
 static CLASS_ATTR_RW(wls_en);
 
+static ssize_t charging_en_sysfs_show(const struct class *c,
+					const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	struct psy_state *pst_usb = &bcdev->psy_list[PSY_TYPE_USB];
+	struct psy_state *pst_wls = &bcdev->psy_list[PSY_TYPE_WLS];
+	bool usb_enabled = false, wls_enabled = false;
+	int rc;
+
+	rc = read_property_id(bcdev, pst_usb, NT_CHARGE_ENABLE);
+	if (rc < 0)
+		return rc;
+	usb_enabled = !!pst_usb->prop[NT_CHARGE_ENABLE];
+
+	if (!bcdev->wls_not_supported) {
+		rc = read_property_id(bcdev, pst_wls, WLS_EN);
+		if (rc < 0)
+			return rc;
+		wls_enabled = !!pst_wls->prop[WLS_EN];
+	}
+
+	// Both should be in the same state, if not it indicates an error
+	if (usb_enabled != wls_enabled && !bcdev->wls_not_supported) {
+		pr_warn("Inconsistent charging states: USB=%d, WLS=%d\n",
+			usb_enabled, wls_enabled);
+	}
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", usb_enabled);
+}
+
+static ssize_t charging_en_sysfs_store(const struct class *c,
+					const struct class_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int rc;
+	bool val;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	// First disable/enable USB charging
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+				NT_CHARGE_ENABLE, val);
+	if (rc < 0) {
+		pr_err("Failed to %s USB charging, rc=%d\n",
+			val ? "enable" : "disable", rc);
+		goto exit;
+	}
+
+	// Then disable/enable wireless charging
+	if (!bcdev->wls_not_supported) {
+		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_WLS],
+					WLS_EN, val);
+		if (rc < 0) {
+			pr_err("Failed to %s wireless charging, rc=%d\n",
+				val ? "enable" : "disable", rc);
+			// Revert USB charging state on wireless charging failure
+			write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
+					NT_CHARGE_ENABLE, !val);
+			goto exit;
+		}
+	}
+
+	pr_info("Charging %s for both USB and wireless\n",
+		val ? "enabled" : "disabled");
+
+exit:
+	return rc < 0 ? rc : count;
+}
+static ssize_t charging_en_show(const struct class *c,
+				const struct class_attribute *attr, char *buf)
+{
+	return charging_en_sysfs_show(c, attr, buf);
+}
+
+static ssize_t charging_en_store(const struct class *c,
+				const struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	return charging_en_sysfs_store(c, attr, buf, count);
+}
+static CLASS_ATTR_RW(charging_en);
+
 static int battery_chg_ship_mode(struct battery_chg_dev *bcdev)
 {
 	struct battery_charger_ship_mode_req_msg msg = { { 0 } };
@@ -4639,6 +4833,7 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_wls_reverse_status.attr,
 	&class_attr_wls_reverse_fod.attr,
 	&class_attr_wls_en.attr,
+	&class_attr_charging_en.attr,
 	&class_attr_wls_cp_reg.attr,
 	&class_attr_wls_cp_data.attr,
 	&class_attr_chemical_id.attr,
